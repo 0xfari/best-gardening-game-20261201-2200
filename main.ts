@@ -1,19 +1,21 @@
-// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
+// Sunny Acres — a best-game-01 entry (Node 22, standard library only): the game is this directory's
 // game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
 // modules, no library and no network request), and the program hands it in. It copies game/ and
 // screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
-// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
-// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
-// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
-// in screenshots/ (the first by name is the cover) and run it.
+// judge reads, with the vendored make.fun library. Sunny Acres is a full gardening game: 18 soil
+// beds, three crops with four growth stages each, watering, weeds and pests, rain, 45-second days
+// with a rising coin quota, four seasons, and a shop bar — all canvas-drawn, keyboard + mouse.
+// Before the dossier is built, main.ts validates the game tree itself (index.html present, every
+// source module present, screenshots within the caps) and writes /output/build.json, a manifest
+// of what was handed in, so a bad tree fails loudly here instead of silently reaching the judge.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
@@ -26,6 +28,13 @@ mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
 if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+
+// Sunny Acres pre-flight: the game tree is validated before the dossier is built, so a
+// missing page, a missing source module, or an out-of-cap screenshot fails here with a
+// plain message instead of reaching the judge as a broken entry. The manifest records
+// exactly what was handed in.
+const inventory = validateGameTree(here);
+writeBuildManifest(out, inventory);
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
@@ -49,6 +58,98 @@ try {
   // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
   console.error(refusalReport(out, 'game', caps, err));
   process.exitCode = 1;
+}
+
+// ---- Sunny Acres pre-flight: validate the game tree and record what was handed in ----
+
+interface GameInventory {
+  files: number;
+  bytes: number;
+  modules: string[];
+  screenshots: string[];
+  indexSha256: string;
+}
+
+/**
+ * Walk entry/game/ and entry/screenshots/ and refuse a broken tree before the dossier is
+ * built. The game must have its page (game/index.html, non-empty), its source modules
+ * (game/src/*.js, at least the seven the game ships), and 1–4 screenshots, each a PNG or
+ * JPEG within the 256 KiB cap. Returns the inventory the manifest records.
+ */
+function validateGameTree(here: string): GameInventory {
+  const gameDir = join(here, 'game');
+  const indexPath = join(gameDir, 'index.html');
+  if (!existsSync(indexPath)) throw new Error(`main.ts: game/index.html is missing (the page a browser opens, at game/'s root)`);
+  const indexBytes = readFileSync(indexPath);
+  if (indexBytes.length === 0) throw new Error('main.ts: game/index.html is empty');
+
+  const srcDir = join(gameDir, 'src');
+  if (!existsSync(srcDir)) throw new Error('main.ts: game/src/ is missing (the game\'s source modules)');
+  const modules = readdirSync(srcDir).filter((name) => name.endsWith('.js')).sort();
+  const required = ['config.js', 'input.js', 'main.js', 'random.js', 'render.js', 'shots.js', 'world.js'];
+  for (const name of required) {
+    if (!modules.includes(name)) throw new Error(`main.ts: game/src/${name} is missing (the game needs all seven source modules)`);
+    if (statSync(join(srcDir, name)).size === 0) throw new Error(`main.ts: game/src/${name} is empty`);
+  }
+
+  // The tree's own totals, game/ plus screenshots/, so the manifest states what was handed in.
+  let files = 0;
+  let bytes = 0;
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.isFile()) {
+        files++;
+        bytes += statSync(path).size;
+      }
+    }
+  };
+  walk(gameDir);
+
+  const shotsDir = join(here, 'screenshots');
+  const screenshots: string[] = [];
+  if (existsSync(shotsDir)) {
+    for (const name of readdirSync(shotsDir).filter((n) => !n.startsWith('.')).sort()) {
+      const path = join(shotsDir, name);
+      if (!statSync(path).isFile()) continue;
+      const size = statSync(path).size;
+      if (size > 262144) throw new Error(`main.ts: screenshots/${name} is ${size.toLocaleString('en-US')} bytes (max 262,144)`);
+      const head = readFileSync(path).subarray(0, 3);
+      const isPng = head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e;
+      const isJpeg = head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+      if (!isPng && !isJpeg) throw new Error(`main.ts: screenshots/${name} is neither a PNG nor a JPEG`);
+      screenshots.push(name);
+      files++;
+      bytes += size;
+    }
+  }
+  if (screenshots.length === 0) throw new Error('main.ts: screenshots/ holds no image (the first by name is the cover)');
+  if (screenshots.length > 4) throw new Error(`main.ts: screenshots/ has ${screenshots.length} files (max 4)`);
+
+  return {
+    files,
+    bytes,
+    modules,
+    screenshots,
+    indexSha256: createHash('sha256').update(indexBytes).digest('hex'),
+  };
+}
+
+/** Write /output/build.json: the game's name, what was handed in, and its page's hash. */
+function writeBuildManifest(out: string, inventory: GameInventory): void {
+  const manifest = {
+    game: 'Sunny Acres',
+    competition: 'best-gardening-game-20261201-2200',
+    entrypoint: 'main.ts',
+    files: inventory.files,
+    bytes: inventory.bytes,
+    modules: inventory.modules,
+    screenshots: inventory.screenshots,
+    indexSha256: inventory.indexSha256,
+    builtAt: new Date().toISOString(),
+  };
+  writeFileSync(join(out, 'build.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
